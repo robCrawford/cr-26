@@ -8,7 +8,10 @@ import {
   html,
   mount,
   componentRegistry,
-  renderComponent
+  renderComponent,
+  RunAction,
+  SubscriptionThunk,
+  subscriptionThunkCache
 } from "./cr-26";
 import { log } from "./log";
 import * as vdom from "./vdom";
@@ -1254,6 +1257,257 @@ describe("Component Lifecycle & State Management", () => {
       expect(firstCleanup).toHaveBeenCalledTimes(1);
       expect(connectCount).toBe(2);
       expect(secondCleanup).not.toHaveBeenCalled();
+    });
+
+    it("replaces a subscription with new data after cleaning up the previous connection", () => {
+      type Actions = Readonly<{ ChangeRoom: { room: string } }>;
+      const events: string[] = [];
+      let dispatch: RunAction<Actions> = (): void => {};
+
+      const comp = component<{
+        State: Readonly<Record<string, never>>;
+        ActionPayloads: Actions;
+        SubscriptionPayloads: Readonly<{ Feed: { room: string } }>;
+      }>(({ subscription }) => ({
+        state: () => ({}),
+        init: subscription("Feed", { room: "first" }),
+        actions: {
+          ChangeRoom: (
+            { room },
+            { state }
+          ): { state: Readonly<Record<string, never>>; next: SubscriptionThunk } => ({
+            state,
+            next: subscription("Feed", { room })
+          })
+        },
+        subscriptions: {
+          Feed: ({ room }) => ({
+            connect: (): (() => void) => {
+              events.push(`connect:${room}`);
+              return (): void => {
+                events.push(`cleanup:${room}`);
+              };
+            }
+          })
+        },
+        view: ({ id }) => div(`#${id}`)
+      }));
+
+      mount<Actions>({ app: comp, props: {}, init: (runAction) => (dispatch = runAction) });
+      dispatch("ChangeRoom", { room: "second" });
+
+      expect(events).toEqual(["connect:first", "cleanup:first", "connect:second"]);
+    });
+
+    it("keeps subscriptions independent across names and component instances", () => {
+      type ChildActions = Readonly<{ Reconnect: undefined }>;
+      type ParentActions = Readonly<{ HideFirst: undefined }>;
+      const events: string[] = [];
+      let reconnectFirst: RunAction<ChildActions> = (): void => {};
+      let dispatch: RunAction<ParentActions> = (): void => {};
+      let alertConnections = 0;
+
+      const child = component<{
+        Props: Readonly<{ label: string }>;
+        State: Readonly<Record<string, never>>;
+        ActionPayloads: ChildActions;
+        SubscriptionPayloads: Readonly<{ Feed: undefined; Alerts: undefined }>;
+      }>(({ subscription }) => ({
+        state: () => ({}),
+        init: [subscription("Feed"), subscription("Alerts")],
+        actions: {
+          Reconnect: (
+            _,
+            { state }
+          ): { state: Readonly<Record<string, never>>; next: SubscriptionThunk } => ({
+            state,
+            next: subscription("Feed")
+          })
+        },
+        subscriptions: {
+          Feed: () => ({
+            connect: (runAction): (() => void) => {
+              const label = events.filter((event) => event.startsWith("connect:feed")).length;
+              if (label === 0) {
+                reconnectFirst = runAction;
+              }
+              events.push(`connect:feed:${label}`);
+              return (): void => {
+                events.push(`cleanup:feed:${label}`);
+              };
+            }
+          }),
+          Alerts: () => ({
+            connect: (): (() => void) => {
+              const label = alertConnections++;
+              events.push(`connect:alerts:${label}`);
+              return (): void => {
+                events.push(`cleanup:alerts:${label}`);
+              };
+            }
+          })
+        },
+        view: ({ id, props }) => div(`#${id}`, props.label)
+      }));
+
+      const parent = component<{
+        State: Readonly<{ showFirst: boolean }>;
+        ActionPayloads: ParentActions;
+      }>(() => ({
+        state: () => ({ showFirst: true }),
+        actions: {
+          HideFirst: (): { state: { showFirst: boolean } } => ({ state: { showFirst: false } })
+        },
+        view: ({ id, state }) =>
+          div(`#${id}`, [
+            ...(state.showFirst ? [child("#first", { label: "first" })] : []),
+            child("#second", { label: "second" })
+          ])
+      }));
+
+      mount<ParentActions>({ app: parent, props: {}, init: (runAction) => (dispatch = runAction) });
+      expect(events).toEqual([
+        "connect:feed:0",
+        "connect:alerts:0",
+        "connect:feed:1",
+        "connect:alerts:1"
+      ]);
+
+      reconnectFirst("Reconnect");
+      expect(events.slice(4)).toEqual(["cleanup:feed:0", "connect:feed:2"]);
+
+      dispatch("HideFirst");
+      expect(events.slice(6)).toEqual(["cleanup:alerts:0", "cleanup:feed:2"]);
+    });
+
+    it("cleans up subscriptions and ignores stale callbacks when the app is remounted", () => {
+      type Actions = Readonly<{ Update: { value: number } }>;
+      const cleanup = vi.fn();
+      const callbacks: RunAction<Actions>[] = [];
+      const comp = component<{
+        State: Readonly<{ value: number }>;
+        ActionPayloads: Actions;
+        SubscriptionPayloads: Readonly<{ Feed: undefined }>;
+      }>(({ subscription }) => ({
+        state: () => ({ value: 0 }),
+        init: subscription("Feed"),
+        actions: { Update: ({ value }) => ({ state: { value } }) },
+        subscriptions: {
+          Feed: () => ({
+            connect: (runAction): (() => void) => {
+              callbacks.push(runAction);
+              return cleanup;
+            }
+          })
+        },
+        view: ({ id, state }) => div(`#${id}`, `${state.value}`)
+      }));
+
+      mount({ app: comp, props: {} });
+      mount({ app: comp, props: {} });
+      expect(cleanup).toHaveBeenCalledTimes(1);
+      expect(callbacks).toHaveLength(2);
+      callbacks[0]("Update", { value: 99 });
+      expect(componentRegistry.get("app")?.state).toEqual({ value: 0 });
+      callbacks[1]("Update", { value: 42 });
+      expect(componentRegistry.get("app")?.state).toEqual({ value: 42 });
+      _resetForTest();
+
+      expect(cleanup).toHaveBeenCalledTimes(2);
+    });
+
+    it("memoizes subscription thunks and evicts stale entries on render and unmount", () => {
+      type Actions = Readonly<{ Advance: undefined; Hide: undefined }>;
+      let dispatch: RunAction<Actions> = (): void => {};
+      const renderedThunks: SubscriptionThunk[] = [];
+
+      const child = component<{
+        Props: Readonly<{ value: number }>;
+        SubscriptionPayloads: Readonly<{ Feed: { value: number } }>;
+      }>(({ subscription }) => ({
+        subscriptions: { Feed: () => ({ connect: () => (): void => {} }) },
+        view: ({ id, props }) => {
+          const first = subscription("Feed", { value: props.value });
+          expect(subscription("Feed", { value: props.value })).toBe(first);
+          renderedThunks.push(first);
+          return div(`#${id}`);
+        }
+      }));
+      const parent = component<{
+        State: Readonly<{ value: number; visible: boolean }>;
+        ActionPayloads: Actions;
+      }>(() => ({
+        state: () => ({ value: 0, visible: true }),
+        actions: {
+          Advance: (_, { state }) => ({ state: { ...state, value: state.value + 1 } }),
+          Hide: (_, { state }) => ({ state: { ...state, visible: false } })
+        },
+        view: ({ id, state }) =>
+          div(`#${id}`, state.visible ? [child("#child", { value: state.value })] : [])
+      }));
+
+      mount<Actions>({ app: parent, props: {}, init: (runAction) => (dispatch = runAction) });
+      expect(subscriptionThunkCache.size).toBe(1);
+
+      dispatch("Advance");
+      expect(renderedThunks[1]).not.toBe(renderedThunks[0]);
+      expect(subscriptionThunkCache.size).toBe(1);
+      expect(Array.from(subscriptionThunkCache.values())).toEqual([renderedThunks[1]]);
+
+      dispatch("Hide");
+      expect(subscriptionThunkCache.size).toBe(0);
+    });
+
+    it("ignores callbacks from an unmounted subscription after the same ID remounts", () => {
+      type ChildActions = Readonly<{ Update: { value: number } }>;
+      type ParentActions = Readonly<{ Toggle: undefined }>;
+      let staleCallback: RunAction<ChildActions> = (): void => {};
+      let currentCallback: RunAction<ChildActions> = (): void => {};
+      let dispatch: RunAction<ParentActions> = (): void => {};
+      let connectionCount = 0;
+
+      const child = component<{
+        State: Readonly<{ value: number }>;
+        ActionPayloads: ChildActions;
+        SubscriptionPayloads: Readonly<{ Feed: undefined }>;
+      }>(({ subscription }) => ({
+        state: () => ({ value: 0 }),
+        init: subscription("Feed"),
+        actions: {
+          Update: ({ value }) => ({ state: { value } })
+        },
+        subscriptions: {
+          Feed: () => ({
+            connect: (runAction): (() => void) => {
+              if (connectionCount++ === 0) {
+                staleCallback = runAction;
+              }
+              currentCallback = runAction;
+              return (): void => {};
+            }
+          })
+        },
+        view: ({ id, state }) => div(`#${id}`, `${state.value}`)
+      }));
+      const parent = component<{
+        State: Readonly<{ visible: boolean }>;
+        ActionPayloads: ParentActions;
+      }>(() => ({
+        state: () => ({ visible: true }),
+        actions: {
+          Toggle: (_, { state }) => ({ state: { visible: !state.visible } })
+        },
+        view: ({ id, state }) => div(`#${id}`, state.visible ? [child("#child", {})] : [])
+      }));
+
+      mount<ParentActions>({ app: parent, props: {}, init: (runAction) => (dispatch = runAction) });
+      dispatch("Toggle");
+      dispatch("Toggle");
+      expect(connectionCount).toBe(2);
+      staleCallback("Update", { value: 99 });
+      expect(componentRegistry.get("child")?.state).toEqual({ value: 0 });
+      currentCallback("Update", { value: 42 });
+      expect(componentRegistry.get("child")?.state).toEqual({ value: 42 });
     });
 
     it("should render state change when subscription returned as next from post-mount action", () => {

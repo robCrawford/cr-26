@@ -242,7 +242,7 @@ function connectSubscription(
 
   const runAction = (actionName: unknown, actionData?: unknown): void => {
     const currentInstance = componentRegistry.get(id);
-    if (currentInstance) {
+    if (currentInstance === instance) {
       executeAction(currentInstance, String(actionName), actionData);
     }
   };
