@@ -485,6 +485,8 @@ Returns a `Subscription` object — see below.
 
 Receives a component-scoped `runAction` and returns a cleanup function. The cleanup is called automatically on unmount or when the same subscription is re-triggered.
 
+Start subscriptions via `init` or by returning a subscription thunk as `next`; state changes and renders do not automatically replace them. Each subscription name is tracked separately per component. Re-triggering a name cleans up the old connection before connecting the new one, even if its payload is unchanged.
+
 ```typescript
 connect: (runAction: RunAction<ActionPayloads>) => () => void
 ```

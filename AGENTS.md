@@ -212,22 +212,31 @@ tasks: {
 Unlike tasks (one-shot: perform → success/failure), subscriptions stay open and dispatch actions imperatively via a component-scoped `runAction`. The framework automatically tears down the subscription when the component unmounts or when the same subscription is re-triggered.
 
 ```typescript
+import { component, html, Next, Subscription, VNode } from "cr-26";
+
+const { div } = html;
+
+type State = Readonly<{ messages: string[] }>;
+export type ActionPayloads = Readonly<{
+  ChangeFeed: { url: string };
+  OnMessage: { text: string };
+}>;
+type SubscriptionPayloads = Readonly<{ MessageFeed: { url: string } }>;
+
 type Component = {
-  State: Readonly<{ messages: string[] }>;
-  ActionPayloads: Readonly<{
-    Init: undefined;
-    OnMessage: { text: string };
-  }>;
-  SubscriptionPayloads: Readonly<{
-    MessageFeed: { url: string };
-  }>;
+  State: State;
+  ActionPayloads: ActionPayloads;
+  SubscriptionPayloads: SubscriptionPayloads;
 };
 
-export const chat = component<Component>(({ action, subscription }) => ({
+export const chat = component<Component>(({ subscription }) => ({
   state: (): State => ({ messages: [] }),
   init: subscription("MessageFeed", { url: "wss://example.com/chat" }),
   actions: {
-    Init: (_, { state }): { state: State } => ({ state }),
+    ChangeFeed: ({ url }, { state }): { state: State; next: Next } => ({
+      state,
+      next: subscription("MessageFeed", { url })
+    }),
     OnMessage: ({ text }, { state }): { state: State } => ({
       state: { ...state, messages: [...state.messages, text] }
     })
@@ -251,8 +260,11 @@ export const chat = component<Component>(({ action, subscription }) => ({
 **Key rules for subscriptions:**
 - `connect` receives `runAction` — the only legitimate way to dispatch from a persistent listener
 - `connect` MUST return a cleanup function (called by the framework on unmount or re-subscribe)
-- Re-triggering the same subscription tears down the old one before connecting the new one
-- `runAction` silently no-ops if the component has been unmounted
+- Start a subscription through `init` or by returning its thunk as `next`; rendering or changing state alone does not start or replace one. `ChangeFeed` above explicitly replaces the feed.
+- The runtime tracks one active subscription per component ID and subscription name. Re-triggering the same name, even with the same payload, calls the old cleanup before connecting the new one. Other names and component instances are independent.
+- After replacement, an old callback can still dispatch while the same component instance is mounted. Cleanup should stop the event source; queued callbacks are not discarded automatically.
+- `runAction` from an unmounted instance silently no-ops, including if a new instance later mounts with the same ID.
+- There is no separate unsubscribe thunk; cleanup is automatic on replacement, unmount, or app reset.
 
 ### External I/O Wiring
 
@@ -698,6 +710,7 @@ Comprehensive patterns:
 - Testing actions with/without next
 - Testing passed in action thunks
 - Testing tasks (perform, success, failure)
+- Testing subscriptions (connect, dispatched actions, cleanup)
 
 ActionThunk props patterns:
 
@@ -706,6 +719,37 @@ ActionThunk props patterns:
 Page component patterns:
 
 - Testing page components with rootTask init
+
+For the `chat` subscription above, test the connection and cleanup with a fake WebSocket:
+
+```typescript
+import { RunAction } from "cr-26";
+import { componentTest } from "cr-26/test";
+import { expect, it, vi } from "vitest";
+import { chat, type ActionPayloads } from "./chat";
+
+it("dispatches messages and closes the feed", (): void => {
+  const socket = {
+    onmessage: (_event: { data: string }): void => {},
+    close: vi.fn()
+  };
+  vi.stubGlobal("WebSocket", vi.fn(() => socket));
+
+  try {
+    const { subscriptionTest } = componentTest(chat);
+    const { connect } = subscriptionTest("MessageFeed", { url: "wss://example.com/chat" });
+    const runAction: RunAction<ActionPayloads> = vi.fn();
+    const cleanup = connect(runAction);
+
+    socket.onmessage({ data: "hello" });
+    expect(runAction).toHaveBeenCalledWith("OnMessage", { text: "hello" });
+    cleanup();
+    expect(socket.close).toHaveBeenCalledOnce();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+```
 
 ```typescript
 import { componentTest, expectOne } from "cr-26/test";
